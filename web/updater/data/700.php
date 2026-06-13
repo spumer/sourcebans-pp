@@ -13,6 +13,20 @@ foreach ($auth as $setting => $value) {
     $this->dbs->execute();
 }
 
+// DB_CHARSET sits in a DDL "DEFAULT CHARSET=" position, where MySQL/MariaDB
+// reject a bound parameter — and Database::query() only substitutes :prefix,
+// never :charset. Under native prepares (PDO::ATTR_EMULATE_PREPARES=false) the
+// old ":charset" placeholder reached the server verbatim and threw a fatal
+// PDOException, stalling the whole updater at version 700. Inline the charset
+// as a validated literal instead. (fail-fast: reject anything but a bare
+// charset identifier before it touches a DDL statement.)
+$charset = DB_CHARSET;
+if (!preg_match('/^[A-Za-z0-9_]+$/', $charset)) {
+    throw new \RuntimeException(
+        "Migration 700 aborted: DB_CHARSET '" . $charset . "' is not a valid charset identifier ([A-Za-z0-9_]+)."
+    );
+}
+
 $this->dbs->query(
     "CREATE TABLE IF NOT EXISTS `:prefix_login_tokens` (
         `jti` varchar(16) NOT NULL,
@@ -20,9 +34,7 @@ $this->dbs->query(
         `lastAccessed` int(11) NOT NULL,
         PRIMARY KEY (`jti`),
         UNIQUE KEY `secret` (`secret`)
-    ) ENGINE=InnoDB DEFAULT CHARSET=:charset;"
+    ) ENGINE=InnoDB DEFAULT CHARSET=" . $charset . ";"
 );
-
-$this->dbs->bind(':charset', DB_CHARSET);
 
 return $this->dbs->execute();

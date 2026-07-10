@@ -73,6 +73,21 @@ ConVar sb_id;
 Database DB;
 Database SQLiteDB;
 
+/* Connection state machine for honest reconnect (port of the reconnect logic
+ * added for sbpp_checker in #1378) plus a liveness probe: the first real use of
+ * a fresh handle is a cheap `SELECT 1`, so a dead/zombie connection is caught
+ * before any ban logic runs and enforcement fails SAFE instead of fail-open. */
+enum DatabaseState
+{
+	DatabaseState_None = 0,
+	DatabaseState_Wait,
+	DatabaseState_Connecting,
+	DatabaseState_Connected,
+}
+DatabaseState g_DatabaseState = DatabaseState_None;
+int g_iSequence = 0;
+int g_iConnectLock = 0;
+
 char
 	ServerIp[24]
 	, ServerPort[7]
@@ -93,7 +108,6 @@ bool
 	, loadGroups
 	, loadOverrides
 	, LateLoaded
-	, g_bConnecting = false
 	, requireSiteLogin = false /* Require a lastvisited from SB site */
 	, backupConfig = true
 	, enableAdmins = true
@@ -203,7 +217,6 @@ public void OnPluginStart()
 	g_FlagLetters = CreateFlagLetters();
 
 	BuildPath(Path_SM, logFile, sizeof(logFile), "logs/sourcebans.log");
-	g_bConnecting = true;
 
 	// Catch config error and show link to FAQ
 	if (!SQL_CheckConfig("sourcebans"))
@@ -217,7 +230,7 @@ public void OnPluginStart()
 		return;
 	}
 
-	Database.Connect(GotDatabase, "sourcebans");
+	DB_Connect();
 
 	BuildPath(Path_SM, groupsLoc, sizeof(groupsLoc), "configs/sourcebans/sb_admin_groups.cfg");
 
@@ -302,6 +315,7 @@ public void OnClientDisconnect(int client)
 	if (PlayerRecheck[client] != INVALID_HANDLE)
 	{
 		delete PlayerRecheck[client];
+		PlayerRecheck[client] = INVALID_HANDLE;
 	}
 
 	FormatEx(g_sSteamIDs[client], sizeof(g_sSteamIDs[]), "\0");
@@ -335,18 +349,42 @@ public void OnClientConnected(int client)
 	if (strncmp(auth[6], "ID_", 3) == 0)
 		GetClientAuthId(client, AuthId_Steam2, g_sSteamIDs[client], sizeof(g_sSteamIDs[]), false);
 
-	/* Do not check bots nor check player with lan steamid. */
-	if (auth[0] == 'B' || auth[9] == 'L' || DB == INVALID_HANDLE)
+	/* Bots and LAN steamids are legitimately uncheckable — wave them through. */
+	if (auth[0] == 'B' || auth[9] == 'L')
 	{
 		PlayerStatus[client] = true;
 		return;
 	}
+
+	// Fail-safe: a real (non-bot, non-LAN) player must never be waved
+	// through as "clean". RequestBanCheck either queries now or, if the DB is
+	// down, arms a recheck so they are verified (and kicked if banned) once the
+	// connection is restored — never fail-open during an outage.
+	RequestBanCheck(client);
 }
 
 public void OnClientAuthorized(int client, const char[] auth)
 {
 	if (PlayerStatus[client])
 		return;
+
+	RequestBanCheck(client);
+}
+
+/* Issue the ban-verify query for a connected player. Single entry point so
+ * OnClientConnected, OnClientAuthorized and ClientRecheck (post-reconnect) all
+ * share one null-DB guard: while the handle is dead we DON'T query (would crash
+ * and fail-open) — we arm a recheck and kick off a reconnect instead. */
+stock void RequestBanCheck(int client)
+{
+	if (DB == INVALID_HANDLE)
+	{
+		if (PlayerRecheck[client] != INVALID_HANDLE)
+			delete PlayerRecheck[client];
+		PlayerRecheck[client] = CreateTimer(RetryTime, ClientRecheck, client);
+		DB_Connect();
+		return;
+	}
 
 	char Query[256];
 	FormatEx(Query, sizeof(Query), "SELECT bid, ip FROM %s_bans WHERE ((type = 0 AND authid REGEXP '^STEAM_[0-9]:%s$') OR (type = 1 AND ip = '%s')) AND (length = '0' OR ends > UNIX_TIMESTAMP()) AND RemoveType IS NULL", DatabasePrefix, g_sSteamIDs[client][8], g_sPlayerIP[client]);
@@ -370,14 +408,16 @@ public void OnRebuildAdminCache(AdminCachePart part)
 		case AdminCache_Admins:
 		loadAdmins = true;
 	}
-	if (DB == INVALID_HANDLE) {
-		if (!g_bConnecting) {
-			g_bConnecting = true;
-			Database.Connect(GotDatabase, "sourcebans");
-		}
+	if (g_DatabaseState != DatabaseState_Connected) {
+		// Not proven live yet (handle may be non-INVALID but still unverified —
+		// the window between GotDatabase and DB_ProbeDone). Goes through the
+		// state machine + liveness probe; init queries run once the
+		// (re)connected handle is proven live in DB_ProbeDone, never here.
+		DB_Connect();
 	}
 	else {
-		GotDatabase(DB, "", 0);
+		// Already proven live — just (re)issue the admin/override loads.
+		RunInitQueries();
 	}
 }
 
@@ -576,6 +616,16 @@ public Action CommandBanIp(int client, int args)
 	dataPack.WriteString(adminAuth);
 	dataPack.WriteString(adminIp);
 
+	// Guard the shared handle before DB.Escape (a dead handle would crash srcds).
+	if (DB == INVALID_HANDLE)
+	{
+		delete dataPack;
+		ReplyToCommand(client, "[SourceBans++] Ban database is temporarily unavailable, please retry.");
+		LogToFile(logFile, "CommandBanIp: DB handle invalid, deferring ban; attempting reconnect");
+		DB_Connect();
+		return Plugin_Handled;
+	}
+
 	char sQuery[256], argEscaped[sizeof(arg) * 2 + 1];
 	DB.Escape(arg, argEscaped, sizeof(argEscaped));
 
@@ -626,6 +676,16 @@ public Action CommandUnban(int client, int args)
 	dataPack.WriteString(Arguments[len]); // Reason
 	dataPack.WriteString(arg); // Steamid - IP
 	dataPack.WriteString(adminAuth); // Admin SteamID
+
+	// Guard the shared handle before DB.Escape (a dead handle would crash srcds).
+	if (DB == INVALID_HANDLE)
+	{
+		delete dataPack;
+		ReplyToCommand(client, "[SourceBans++] Ban database is temporarily unavailable, please retry.");
+		LogToFile(logFile, "CommandUnban: DB handle invalid, deferring unban; attempting reconnect");
+		DB_Connect();
+		return Plugin_Handled;
+	}
 
 	char query[256], argEscaped[sizeof(arg) * 2 + 1];
 	DB.Escape(arg, argEscaped, sizeof(argEscaped));
@@ -705,6 +765,17 @@ public Action CommandAddBan(int client, int args)
 	} else {
 		strcopy(adminAuth, sizeof(adminAuth), g_sSteamIDs[client]);
 		strcopy(adminIp, sizeof(adminIp), g_sPlayerIP[client]);
+	}
+
+	// Guard the shared handle: a dead/freed DB would crash the server on
+	// DB.Escape below. Fail fast with a readable message and kick off a
+	// reconnect instead of crashing.
+	if (DB == INVALID_HANDLE)
+	{
+		ReplyToCommand(client, "[SourceBans++] Ban database is temporarily unavailable, please retry.");
+		LogToFile(logFile, "CommandAddBan: DB handle invalid, deferring ban; attempting reconnect");
+		DB_Connect();
+		return Plugin_Handled;
 	}
 
 	// Pack everything into a data pack so we can retain it
@@ -1057,31 +1128,120 @@ stock void ResetMenu()
 
 // QUERY CALL BACKS //
 
-public void GotDatabase(Database db, const char[] error, any data)
+/* Honest reconnect for the sbpp_main database connection. Idempotent connect
+ * guarded by a state machine + a monotonic sequence lock so a stale
+ * Database.Connect callback can never overwrite a newer handle. */
+stock void DB_Connect()
 {
-	if (db == INVALID_HANDLE)
+	if (DB != INVALID_HANDLE)
+		return;
+	if (g_DatabaseState == DatabaseState_Wait)
+		return;
+	if (g_DatabaseState != DatabaseState_Connecting)
 	{
-		LogToFile(logFile, "Database failure: %s. See Docs: https://sbpp.github.io/docs/", error);
-		g_bConnecting = false;
+		g_DatabaseState = DatabaseState_Connecting;
+		g_iConnectLock = ++g_iSequence;
+		Database.Connect(GotDatabase, "sourcebans", g_iConnectLock);
+	}
+}
 
-		// Parse the overrides backup!
-		ParseBackupConfig_Overrides();
+public Action Timer_ReconnectDB(Handle timer)
+{
+	g_DatabaseState = DatabaseState_None;
+	DB_Connect();
+	return Plugin_Continue;
+}
+
+/* Call from EVERY query callback whose results == null. Only a real connection
+ * loss tears the handle down and schedules a reconnect; ordinary query errors
+ * are left for the caller to log (no error hiding, no needless reconnect).
+ *
+ * `db` is the callback's own handle (the one the failing query actually ran
+ * on), NOT the global DB. Sequence-locked against the global: if a newer
+ * connect has already replaced DB (db != DB), this callback belongs to a
+ * superseded connection generation and must NOT tear down the fresh handle —
+ * otherwise a late error from a dead connection could kill a live one. */
+void CheckDBConnection(Database db, const char[] error)
+{
+	if (db != DB)          // stale callback from a superseded connection generation — ignore
+		return;
+
+	if (StrContains(error, "Lost connection", false) != -1
+	 || StrContains(error, "gone away", false) != -1)
+	{
+		if (DB != INVALID_HANDLE)
+		{
+			delete DB;
+			DB = null;
+		}
+		if (g_DatabaseState != DatabaseState_Wait)
+		{
+			g_DatabaseState = DatabaseState_Wait;
+			CreateTimer(2.0, Timer_ReconnectDB, _, TIMER_FLAG_NO_MAPCHANGE);
+		}
+	}
+}
+
+/* Liveness probe. SourceMod keys persistent connections by credentials, not by
+ * config section, so sbpp_main can share one underlying handle with other
+ * plugins using the same "sourcebans" login (e.g. sbpp_checker). That means
+ * `delete DB` may only drop a refcount, and a later Connect can hand back the
+ * same — possibly dead — handle. So the handle is trusted ONLY once this cheap
+ * SELECT 1 returns a row: a reused zombie handle is caught before any ban logic
+ * runs, keeping enforcement fail-safe. To drop the probe, have GotDatabase run
+ * the init queries and set the Connected state directly. */
+public void DB_ProbeDone(Database db, DBResultSet results, const char[] error, any seq)
+{
+	if (seq != g_iConnectLock)        // a newer connect superseded us
+		return;
+
+	if (results == null || !results.FetchRow())
+	{
+		LogToFile(logFile, "DB liveness probe failed (%s) — treating handle as dead", error);
+		if (DB != INVALID_HANDLE)
+		{
+			delete DB;
+			DB = null;
+		}
+		if (g_DatabaseState != DatabaseState_Wait)
+		{
+			g_DatabaseState = DatabaseState_Wait;
+			CreateTimer(2.0, Timer_ReconnectDB, _, TIMER_FLAG_NO_MAPCHANGE);
+		}
 		return;
 	}
 
-	DB = db;
+	// Handle proven live: only now is it safe to run init/admin queries and
+	// re-verify players who were waved through while the DB was down.
+	g_DatabaseState = DatabaseState_Connected;
+	RunInitQueries();
+	RearmPendingBanChecks();
+}
 
-	char query[1024];
-
-	// Set character set to UTF8MB4 in the database
-	// Use SetCharset to ensure charset is set synchronously before any operations
-	if (!DB.SetCharset("utf8mb4"))
+/* Re-check every in-game player whose ban status is still unresolved, so anyone
+ * who connected during an outage is verified (and kicked if banned) once the DB
+ * is back. This is what makes the outage window fail-SAFE rather than fail-open. */
+stock void RearmPendingBanChecks()
+{
+	for (int i = 1; i <= MaxClients; i++)
 	{
-		LogToFile(logFile, "Failed to set database charset to utf8mb4, trying async method");
-		// Fallback to async method
-		Format(query, sizeof(query), "SET NAMES utf8mb4");
-		DB.Query(ErrorCheckCallback, query);
+		if (!IsClientConnected(i) || !IsClientInGame(i))
+			continue;
+		if (PlayerStatus[i])              // already verified clean
+			continue;
+		if (PlayerRecheck[i] != INVALID_HANDLE)
+		{
+			delete PlayerRecheck[i];
+			PlayerRecheck[i] = INVALID_HANDLE;
+		}
+		PlayerRecheck[i] = CreateTimer(RetryTime, ClientRecheck, i);
 	}
+}
+
+/* Init/admin/override loading, gated behind the liveness probe. */
+stock void RunInitQueries()
+{
+	char query[1024];
 
 	InsertServerInfo();
 
@@ -1141,7 +1301,44 @@ public void GotDatabase(Database db, const char[] error, any data)
 		#endif
 		loadAdmins = false;
 	}
-	g_bConnecting = false;
+}
+
+public void GotDatabase(Database db, const char[] error, any data)
+{
+	// Honor the sequence lock so a stale/raced connect can't overwrite a
+	// newer handle; drop the extra connection we were handed.
+	if (data != g_iConnectLock)
+	{
+		if (db != INVALID_HANDLE)
+			delete db;
+		return;
+	}
+
+	if (db == INVALID_HANDLE)
+	{
+		LogToFile(logFile, "Database failure: %s. See Docs: https://sbpp.github.io/docs/", error);
+		g_DatabaseState = DatabaseState_None;
+
+		// Parse the overrides backup!
+		ParseBackupConfig_Overrides();
+		return;
+	}
+
+	DB = db;
+
+	// Set charset to utf8mb4 ASYNCHRONOUSLY. The synchronous
+	// DB.SetCharset() (added in #1052) is unstable through proxysql — on failure
+	// SourceMod frees the handle, which then crashes CommandAddBan and makes
+	// VerifyBan fail-open. Async SET NAMES (pre-#1052 behavior) only logs on
+	// failure via ErrorCheckCallback and never frees the handle.
+	char query[64];
+	Format(query, sizeof(query), "SET NAMES utf8mb4");
+	DB.Query(ErrorCheckCallback, query);
+
+	// Do NOT trust the handle yet. Gate all init/admin queries and the Connected
+	// state behind a liveness probe; the first REAL use of the handle is the
+	// cheap SELECT 1, so a reused zombie is caught up front.
+	DB.Query(DB_ProbeDone, "SELECT 1", g_iConnectLock);
 }
 
 public void VerifyInsert(Database db, DBResultSet results, const char[] error, DataPack dataPack)
@@ -1254,14 +1451,18 @@ public void SelectBanIpCallback(Database db, DBResultSet results, const char[] e
 	dataPack.ReadString(targetAuth, sizeof(targetAuth));
 	dataPack.ReadString(adminAuth, sizeof(adminAuth));
 	dataPack.ReadString(adminIp, sizeof(adminIp));
-	DB.Escape(reason, banReason, sizeof(banReason));
-	DB.Escape(targetName, sTEscapedName, sizeof(sTEscapedName));
+	// Use the callback's own db handle (guaranteed valid in a query callback per
+	// dbi.md); the global DB may already have been nulled by a concurrent
+	// connection-loss path, and DB.Escape on a dead handle would crash srcds.
+	db.Escape(reason, banReason, sizeof(banReason));
+	db.Escape(targetName, sTEscapedName, sizeof(sTEscapedName));
 
 	LogMessage("******************************Tagetauth: %s", targetAuth);
 
 	if (results == null)
 	{
 		LogToFile(logFile, "Ban IP Select Query Failed: %s", error);
+		CheckDBConnection(db, error);               // trip honest reconnect if the conn is dead
 		if (admin && IsClientInGame(admin))
 			PrintToChat(admin, "%s%t", Prefix, "Ban Fail");
 		else
@@ -1376,6 +1577,7 @@ public void SelectUnbanCallback(Database db, DBResultSet results, const char[] e
 	if (results == null)
 	{
 		LogToFile(logFile, "Unban Select Query Failed: %s", error);
+		CheckDBConnection(db, error);               // trip honest reconnect if the conn is dead
 		if (admin && IsClientInGame(admin))
 		{
 			PrintToChat(admin, "%ssm_unban failed", Prefix);
@@ -1468,6 +1670,7 @@ public void SelectAddbanCallback(Database db, DBResultSet results, const char[] 
 	if (results == null)
 	{
 		LogToFile(logFile, "Add Ban Select Query Failed: %s", error);
+		CheckDBConnection(db, error);               // trip honest reconnect if the conn is dead
 
 		if (admin && IsClientInGame(admin))
 			PrintToChat(admin, "%s%t", Prefix, "Ban Fail");
@@ -1663,6 +1866,7 @@ public void ErrorCheckCallback(Database db, DBResultSet results, const char[] er
 	if (results == null)
 	{
 		LogToFile(logFile, "Query Failed: %s", error);
+		CheckDBConnection(db, error);               // trip honest reconnect if the conn is dead
 	}
 }
 
@@ -1679,6 +1883,12 @@ public void VerifyBan(Database db, DBResultSet results, const char[] error, int 
 	if (results == null)
 	{
 		LogToFile(logFile, "Verify Ban Query Failed: %s", error);
+		CheckDBConnection(db, error);               // trip honest reconnect if the conn is dead
+		// Player stays unverified (PlayerStatus[client] == false). ClientRecheck
+		// re-queries on RetryTime; once the DB is back the ban check completes and
+		// a banned player is kicked => fail-SAFE, not fail-open.
+		if (PlayerRecheck[client] != INVALID_HANDLE)
+			delete PlayerRecheck[client];
 		PlayerRecheck[client] = CreateTimer(RetryTime, ClientRecheck, client);
 		return;
 	}
@@ -1704,11 +1914,14 @@ public void VerifyBan(Database db, DBResultSet results, const char[] error, int 
 
 				FormatEx(sQuery, sizeof sQuery, "UPDATE %s_bans SET `ip` = '%s' WHERE `bid` = '%d'", DatabasePrefix, clientIp, iBid);
 
-				DB.Query(SQL_OnIPMend, sQuery, client);
+				// Callback-local db, not the global DB: a concurrent connection-loss
+				// path may already have nulled DB, and DB.Query on a dead handle
+				// would crash srcds — right here, on the enforcement path.
+				db.Query(SQL_OnIPMend, sQuery, client);
 			}
 		}
 
-		DB.Escape(g_sName[client], Name, sizeof Name);
+		db.Escape(g_sName[client], Name, sizeof Name);
 
 		if (serverID == -1)
 		{
@@ -2160,12 +2373,16 @@ public void OverridesDone(Database db, DBResultSet results, const char[] error, 
 
 public Action ClientRecheck(Handle timer, any client)
 {
+	// This timer is ending now (Plugin_Stop), so clear our reference FIRST.
+	// OnClientConnected -> RequestBanCheck may arm a NEW recheck timer if the DB
+	// is still down; clearing afterwards would lose that fresh handle.
+	PlayerRecheck[client] = INVALID_HANDLE;
+
 	if (!PlayerStatus[client] && IsClientConnected(client))
 	{
 		OnClientConnected(client);
 	}
 
-	PlayerRecheck[client] = INVALID_HANDLE;
 	return Plugin_Stop;
 }
 
@@ -2404,6 +2621,14 @@ public int Native_SBReportPlayer(Handle plugin, int numParams)
 
 	GetNativeString(3, sReason, iReasonLen);
 
+	// Guard the shared handle before DB.Escape (a dead handle would crash srcds).
+	if (DB == INVALID_HANDLE)
+	{
+		LogToFile(logFile, "SBPP_ReportPlayer: DB handle invalid, report dropped; attempting reconnect");
+		DB_Connect();
+		return 0;
+	}
+
 	char sREscapedName[MAX_NAME_LENGTH * 2 + 1], sTEscapedName[MAX_NAME_LENGTH * 2 + 1];
 	char[] sEscapedReason = new char[iReasonLen * 2 + 1];
 
@@ -2430,7 +2655,11 @@ public int Native_SBReportPlayer(Handle plugin, int numParams)
 public void SQL_OnReportPlayer(Database db, DBResultSet results, const char[] error, DataPack dataPack)
 {
 	if (results == null)
+	{
 		LogToFile(logFile, "Failed to submit report: %s", error);
+		CheckDBConnection(db, error);               // trip honest reconnect if the conn is dead
+		delete dataPack;                           // was leaked on the error path
+	}
 	else
 	{
 		dataPack.Reset();

@@ -1379,16 +1379,14 @@ public void GotDatabase(Database db, const char[] error, any data)
 		return;
 	}
 
-	// Set character set to UTF8MB4 in the database
-	// Use SQL_SetCharset to ensure charset is set synchronously before any operations
-	if (!db.SetCharset("utf8mb4"))
-	{
-		LogError("Failed to set database charset to utf8mb4");
-		// Fallback to async method
-		char query[128];
-		Format(query, sizeof(query), "SET NAMES utf8mb4");
-		db.Query(Query_ErrorCheck, query);
-	}
+	// Set charset to utf8mb4 ASYNCHRONOUSLY (mirror of the sbpp_main fix). The
+	// synchronous db.SetCharset() (added in #1052) is unstable through proxysql —
+	// on failure SourceMod frees the handle, leading to the same freed-handle /
+	// fail-open class fixed in sbpp_main. Async SET NAMES only logs on failure
+	// (Query_ErrorCheck) and never frees the handle.
+	char query[128];
+	Format(query, sizeof(query), "SET NAMES utf8mb4");
+	db.Query(Query_ErrorCheck, query);
 
 	// Process queue
 	SQLiteDB.Query(Query_ProcessQueue,

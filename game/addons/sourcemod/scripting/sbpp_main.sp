@@ -111,7 +111,6 @@ bool
 	, loadGroups
 	, loadOverrides
 	, LateLoaded
-	, g_bConnecting = false
 	, requireSiteLogin = false /* Require a lastvisited from SB site */
 	, backupConfig = true
 	, enableAdmins = true
@@ -330,6 +329,7 @@ public void OnClientDisconnect(int client)
 	if (PlayerRecheck[client] != INVALID_HANDLE)
 	{
 		delete PlayerRecheck[client];
+		PlayerRecheck[client] = INVALID_HANDLE;
 	}
 
 	ClearPendingBanState(client);
@@ -441,13 +441,15 @@ public void OnRebuildAdminCache(AdminCachePart part)
 		case AdminCache_Admins:
 		loadAdmins = true;
 	}
-	if (DB == INVALID_HANDLE) {
-		// Goes through the state machine + liveness probe; init queries run once
-		// the (re)connected handle is proven live in DB_ProbeDone.
+	if (g_DatabaseState != DatabaseState_Connected) {
+		// Not proven live yet (handle may be non-INVALID but still unverified —
+		// the window between GotDatabase and DB_ProbeDone). Goes through the
+		// state machine + liveness probe; init queries run once the
+		// (re)connected handle is proven live in DB_ProbeDone, never here.
 		DB_Connect();
 	}
 	else {
-		// Handle already live — just (re)issue the admin/override loads.
+		// Already proven live — just (re)issue the admin/override loads.
 		RunInitQueries();
 	}
 }
@@ -1198,7 +1200,6 @@ stock void DB_Connect()
 	if (g_DatabaseState != DatabaseState_Connecting)
 	{
 		g_DatabaseState = DatabaseState_Connecting;
-		g_bConnecting = true;
 		g_iConnectLock = ++g_iSequence;
 		Database.Connect(GotDatabase, "sourcebans_main", g_iConnectLock);
 	}
@@ -1213,9 +1214,18 @@ public Action Timer_ReconnectDB(Handle timer)
 
 /* Call from EVERY query callback whose results == null. Only a real connection
  * loss tears the handle down and schedules a reconnect; ordinary query errors
- * are left for the caller to log (no error hiding, no needless reconnect). */
-void CheckDBConnection(const char[] error)
+ * are left for the caller to log (no error hiding, no needless reconnect).
+ *
+ * `db` is the callback's own handle (the one the failing query actually ran
+ * on), NOT the global DB. Sequence-locked against the global: if a newer
+ * connect has already replaced DB (db != DB), this callback belongs to a
+ * superseded connection generation and must NOT tear down the fresh handle —
+ * otherwise a late error from a dead connection could kill a live one. */
+void CheckDBConnection(Database db, const char[] error)
 {
+	if (db != DB)          // stale callback from a superseded connection generation — ignore
+		return;
+
 	if (StrContains(error, "Lost connection", false) != -1
 	 || StrContains(error, "gone away", false) != -1)
 	{
@@ -1264,7 +1274,6 @@ public void DB_ProbeDone(Database db, DBResultSet results, const char[] error, a
 	g_DatabaseState = DatabaseState_Connected;
 	RunInitQueries();
 	RearmPendingBanChecks();
-	g_bConnecting = false;
 }
 
 /* Re-check every in-game player whose ban status is still unresolved, so anyone
@@ -1372,7 +1381,6 @@ public void GotDatabase(Database db, const char[] error, any data)
 	{
 		LogToFile(logFile, "Database failure: %s. See Docs: https://sbpp.github.io/docs/", error);
 		g_DatabaseState = DatabaseState_None;
-		g_bConnecting = false;
 
 		// Parse the overrides backup!
 		ParseBackupConfig_Overrides();
@@ -1501,7 +1509,7 @@ public void SelectBanIpCallback(Database db, DBResultSet results, const char[] e
 	if (results == null)
 	{
 		LogToFile(logFile, "Ban IP Select Query Failed: %s", error);
-		CheckDBConnection(error);                  // trip honest reconnect if the conn is dead
+		CheckDBConnection(db, error);               // trip honest reconnect if the conn is dead
 		if (admin && IsClientInGame(admin))
 			PrintToChat(admin, "%s%t", Prefix, "Ban Fail");
 		else
@@ -1620,7 +1628,7 @@ public void SelectUnbanCallback(Database db, DBResultSet results, const char[] e
 	if (results == null)
 	{
 		LogToFile(logFile, "Unban Select Query Failed: %s", error);
-		CheckDBConnection(error);                  // trip honest reconnect if the conn is dead
+		CheckDBConnection(db, error);               // trip honest reconnect if the conn is dead
 		if (admin && IsClientInGame(admin))
 		{
 			PrintToChat(admin, "%ssm_unban failed", Prefix);
@@ -1716,7 +1724,7 @@ public void SelectAddbanCallback(Database db, DBResultSet results, const char[] 
 	if (results == null)
 	{
 		LogToFile(logFile, "Add Ban Select Query Failed: %s", error);
-		CheckDBConnection(error);                  // trip honest reconnect if the conn is dead
+		CheckDBConnection(db, error);               // trip honest reconnect if the conn is dead
 
 		if (admin && IsClientInGame(admin))
 			PrintToChat(admin, "%s%t", Prefix, "Ban Fail");
@@ -1936,7 +1944,7 @@ public void ErrorCheckCallback(Database db, DBResultSet results, const char[] er
 	if (results == null)
 	{
 		LogToFile(logFile, "Query Failed: %s", error);
-		CheckDBConnection(error);                  // trip honest reconnect if the conn is dead
+		CheckDBConnection(db, error);               // trip honest reconnect if the conn is dead
 	}
 }
 
@@ -1955,7 +1963,7 @@ public void VerifyBan(Database db, DBResultSet results, const char[] error, int 
 	if (results == null)
 	{
 		LogToFile(logFile, "Verify Ban Query Failed: %s", error);
-		CheckDBConnection(error);                  // trip honest reconnect if the conn is dead
+		CheckDBConnection(db, error);               // trip honest reconnect if the conn is dead
 		// Player stays unverified (PlayerStatus[client] == false). ClientRecheck
 		// re-queries on RetryTime; once the DB is back the ban check completes and
 		// a banned player is kicked => fail-SAFE, not fail-open.
@@ -1986,11 +1994,14 @@ public void VerifyBan(Database db, DBResultSet results, const char[] error, int 
 
 				FormatEx(sQuery, sizeof sQuery, "UPDATE %s_bans SET `ip` = '%s' WHERE `bid` = '%d'", DatabasePrefix, clientIp, iBid);
 
-				DB.Query(SQL_OnIPMend, sQuery, client);
+				// Callback-local db, not the global DB: a concurrent connection-loss
+				// path may already have nulled DB, and DB.Query on a dead handle
+				// would crash srcds — right here, on the enforcement path.
+				db.Query(SQL_OnIPMend, sQuery, client);
 			}
 		}
 
-		DB.Escape(g_sName[client], Name, sizeof Name);
+		db.Escape(g_sName[client], Name, sizeof Name);
 
 		// Without a usable IP (e.g. SDR client) never match IP bans: an empty
 		// address would otherwise match any type=1 row with a blank IP.
@@ -2953,7 +2964,7 @@ public void SQL_OnReportPlayer(Database db, DBResultSet results, const char[] er
 	if (results == null)
 	{
 		LogToFile(logFile, "Failed to submit report: %s", error);
-		CheckDBConnection(error);                  // trip honest reconnect if the conn is dead
+		CheckDBConnection(db, error);               // trip honest reconnect if the conn is dead
 		delete dataPack;                           // was leaked on the error path
 	}
 	else

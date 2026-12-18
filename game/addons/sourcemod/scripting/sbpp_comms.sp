@@ -1693,12 +1693,19 @@ public void Query_UnBlockUpdate(Database db, DBResultSet results, const char[] e
 	}
 }
 
-// ProcessQueueCallback is called as the result of selecting all the rows from the queue table
 public void Query_ProcessQueue(Database db, DBResultSet results, const char[] error, any data)
 {
 	if (results == null || error[0])
 	{
 		LogError("Query_ProcessQueue failed: %s", error);
+		return;
+	}
+
+	// db belongs to SQLite. MySQL may have disconnected during the queue read;
+	// GotDatabase will read the still-pending rows again on reconnect.
+	if (g_hDatabase == null)
+	{
+		DB_Connect();
 		return;
 	}
 
@@ -1732,24 +1739,17 @@ public void Query_ProcessQueue(Database db, DBResultSet results, const char[] er
 		results.FetchString(7, adminIp, sizeof(adminIp));
 		int type = results.FetchInt(8);
 
-		// Rows queued before sanitizing existed can carry poisoned nicks that
-		// fail the MySQL insert; clean them on the way out so one old row can
-		// never wedge the whole queue again.
+		// Older queue rows can contain malformed UTF-8.
 		char sCleanName[MAX_NAME_LENGTH];
 		SanitizePlayerName(name, sCleanName, sizeof(sCleanName));
 		if (sCleanName[0] == '\0')
 			strcopy(sCleanName, sizeof(sCleanName), auth);
 
-		if (DB_Connect()) {
-			db.Escape(auth, sAuthEscaped, sizeof(sAuthEscaped));
-			db.Escape(sCleanName, banName, sizeof(banName));
-			db.Escape(reason, banReason, sizeof(banReason));
-			db.Escape(adminAuth, sAdmAuthEscaped, sizeof(sAdmAuthEscaped));
-			db.Escape(adminAuth[8], sAdmAuthYZEscaped, sizeof(sAdmAuthYZEscaped));
-		}
-		else
-			continue;
-		// all blocks should be entered into db!
+		g_hDatabase.Escape(auth, sAuthEscaped, sizeof(sAuthEscaped));
+		g_hDatabase.Escape(sCleanName, banName, sizeof(banName));
+		g_hDatabase.Escape(reason, banReason, sizeof(banReason));
+		g_hDatabase.Escape(adminAuth, sAdmAuthEscaped, sizeof(sAdmAuthEscaped));
+		g_hDatabase.Escape(adminAuth[8], sAdmAuthYZEscaped, sizeof(sAdmAuthYZEscaped));
 
 		FormatEx(query, sizeof(query),
 			"INSERT INTO	 %s_comms (authid, name, created, ends, length, reason, aid, adminIp, sid, type) \
@@ -1760,7 +1760,7 @@ public void Query_ProcessQueue(Database db, DBResultSet results, const char[] er
 		#if defined LOG_QUERIES
 		LogToFile(logQuery, "Query_ProcessQueue. QUERY: %s", query);
 		#endif
-		db.Query(Query_AddBlockFromQueue, query, id);
+		g_hDatabase.Query(Query_AddBlockFromQueue, query, id);
 	}
 }
 
@@ -1781,9 +1781,6 @@ public void Query_AddBlockFromQueue(Database db, DBResultSet results, const char
 	}
 	else
 	{
-		// The queue row stays put and is retried on the next connect/map, so
-		// the failure must be loud: without this log a single poisoned row
-		// silently blocked every punishment behind it (2026-12-06 incident).
 		LogError("Query_AddBlockFromQueue: insert of queue row id %d failed: %s", data, error);
 	}
 }

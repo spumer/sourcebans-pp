@@ -8,10 +8,11 @@ once the fix lands. Two layers:
    every path that writes a player name to MySQL or queue2 (SavePunishment,
    InsertTempBlock, Query_ProcessQueue), and log insert failures inside
    Query_AddBlockFromQueue with the queue row id and the error text.
+   Replay must use MySQL for escaping and insertion, not the SQLite handle
+   supplied to the callback that reads queue2.
 
-2. Algorithm: a Python port of the exact SourcePawn byte rules, exercised on
-   fixtures from the 2026-12-06 incident (invalid-UTF-8 nick
-   b"Fr\\xe5\\xe5\\xd2\\xd0.\\xee\\xe5rg" wedged the whole queue) plus control
+2. Algorithm: a Python model exercised on fixtures from the 2026-12-06
+   incident (including the malformed name in the first row) plus control
    chars, specials, Cyrillic, emoji, truncation and lone continuations.
 
 Run:  python -I test_nick_sanitize.py
@@ -108,6 +109,17 @@ def main() -> int:
         if "SanitizePlayerName(" not in body:
             failures.append(f"{fn}() writes the player name without sanitizing it")
 
+    replay = function_body(src, "public void Query_ProcessQueue(")
+    replay = re.sub(r"//[^\n]*|/\*.*?\*/", "", replay, flags=re.S)
+    escapes = re.findall(r"\b(\w+)\s*\.\s*Escape\s*\(", replay)
+    if set(escapes) != {"g_hDatabase"}:
+        failures.append(f"Queue replay must escape using MySQL, got {escapes}")
+    inserts = re.findall(r"\b(\w+)\s*\.\s*Query\s*\(\s*Query_AddBlockFromQueue\s*,", replay)
+    if inserts != ["g_hDatabase"]:
+        failures.append(f"Queue replay must insert using MySQL, got {inserts}")
+    if not re.search(r"if\s*\(g_hDatabase == null\)\s*\{[^}]*return;", replay.split(".Escape")[0]):
+        failures.append("Queue replay must stop before escaping if MySQL disconnected")
+
     body = function_body(src, " Query_AddBlockFromQueue(")
     if "LogError" not in body or "error" not in body:
         failures.append(
@@ -142,7 +154,7 @@ def main() -> int:
         for f in failures:
             print(f"  - {f}")
         return 1
-    print("PASS: nick sanitize contract and algorithm hold")
+    print("PASS: MySQL queue routing, nickname checks and byte fixtures")
     return 0
 
 

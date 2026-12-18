@@ -1732,9 +1732,17 @@ public void Query_ProcessQueue(Database db, DBResultSet results, const char[] er
 		results.FetchString(7, adminIp, sizeof(adminIp));
 		int type = results.FetchInt(8);
 
+		// Rows queued before sanitizing existed can carry poisoned nicks that
+		// fail the MySQL insert; clean them on the way out so one old row can
+		// never wedge the whole queue again.
+		char sCleanName[MAX_NAME_LENGTH];
+		SanitizePlayerName(name, sCleanName, sizeof(sCleanName));
+		if (sCleanName[0] == '\0')
+			strcopy(sCleanName, sizeof(sCleanName), auth);
+
 		if (DB_Connect()) {
 			db.Escape(auth, sAuthEscaped, sizeof(sAuthEscaped));
-			db.Escape(name, banName, sizeof(banName));
+			db.Escape(sCleanName, banName, sizeof(banName));
 			db.Escape(reason, banReason, sizeof(banReason));
 			db.Escape(adminAuth, sAdmAuthEscaped, sizeof(sAdmAuthEscaped));
 			db.Escape(adminAuth[8], sAdmAuthYZEscaped, sizeof(sAdmAuthYZEscaped));
@@ -1770,6 +1778,13 @@ public void Query_AddBlockFromQueue(Database db, DBResultSet results, const char
 		LogToFile(logQuery, "Query_AddBlockFromQueue. QUERY: %s", query);
 		#endif
 		SQLiteDB.Query(Query_ErrorCheck, query);
+	}
+	else
+	{
+		// The queue row stays put and is retried on the next connect/map, so
+		// the failure must be loud: without this log a single poisoned row
+		// silently blocked every punishment behind it (2026-12-06 incident).
+		LogError("Query_AddBlockFromQueue: insert of queue row id %d failed: %s", data, error);
 	}
 }
 
@@ -2767,6 +2782,73 @@ stock bool TempUnBlock(DataPack dataPack)
 	}
 }
 
+/* Copies input to output keeping only printable ASCII (minus SQL-unsafe
+ * specials ' " \ `) and valid UTF-8 sequences. Invalid bytes are dropped one
+ * at a time so the parser resyncs; output is always valid UTF-8, safe for
+ * utf8mb4 columns. Callers substitute the SteamID when the result is empty. */
+stock void SanitizePlayerName(const char[] input, char[] output, int maxlen)
+{
+	int o = 0;
+	int n = strlen(input);
+	for (int i = 0; i < n && o < maxlen - 1;)
+	{
+		int c = input[i] & 0xFF;
+		if (c < 0x80)
+		{
+			if (c >= 0x20 && c != 0x7F && c != '\'' && c != '"' && c != '\\' && c != '`')
+				output[o++] = c;
+			i++;
+			continue;
+		}
+
+		// Multibyte lead: count continuation bytes and reject overlong forms,
+		// UTF-16 surrogates and values beyond U+10FFFF via the second byte.
+		int need = -1;
+		if (c >= 0xC2 && c <= 0xDF)
+			need = 1;
+		else if (c >= 0xE0 && c <= 0xEF)
+			need = 2;
+		else if (c >= 0xF0 && c <= 0xF4)
+			need = 3;
+
+		bool ok = need > 0 && i + need < n;
+		if (ok)
+		{
+			int c2 = input[i + 1] & 0xFF;
+			ok = c2 >= 0x80 && c2 <= 0xBF;
+			if (ok)
+			{
+				if (c == 0xE0)
+					ok = c2 >= 0xA0;
+				else if (c == 0xED)
+					ok = c2 <= 0x9F;
+				else if (c == 0xF0)
+					ok = c2 >= 0x90;
+				else if (c == 0xF4)
+					ok = c2 <= 0x8F;
+			}
+			for (int k = 2; ok && k <= need; k++)
+			{
+				int ck = input[i + k] & 0xFF;
+				ok = ck >= 0x80 && ck <= 0xBF;
+			}
+		}
+
+		if (ok)
+		{
+			for (int k = 0; k <= need && o < maxlen - 1; k++)
+				output[o++] = input[i + k];
+			i += need + 1;
+		}
+		else
+		{
+			// Invalid lead or broken sequence: drop the lead byte only.
+			i++;
+		}
+	}
+	output[o] = '\0';
+}
+
 stock void InsertTempBlock(int length, int type, const char[] name, const char[] auth, const char[] reason, const char[] adminAuth, const char[] adminIp)
 {
 	LogMessage("Saving punishment for %s into queue", auth);
@@ -2778,8 +2860,15 @@ stock void InsertTempBlock(int length, int type, const char[] name, const char[]
 	char sQuery[4096], sQueryVal[2048];
 	char sQueryMute[2048], sQueryGag[2048];
 
+	// Sanitize the nick so a poisoned name can never wedge the queue again;
+	// fall back to the SteamID when nothing readable survives.
+	char sCleanName[MAX_NAME_LENGTH];
+	SanitizePlayerName(name, sCleanName, sizeof(sCleanName));
+	if (sCleanName[0] == '\0')
+		strcopy(sCleanName, sizeof(sCleanName), auth);
+
 	// escaping everything
-	SQLiteDB.Escape(name, banName, sizeof(banName));
+	SQLiteDB.Escape(sCleanName, banName, sizeof(banName));
 	SQLiteDB.Escape(reason, banReason, sizeof(banReason));
 	SQLiteDB.Escape(auth, sAuthEscaped, sizeof(sAuthEscaped));
 	SQLiteDB.Escape(adminAuth, sAdminAuthEscaped, sizeof(sAdminAuthEscaped));
@@ -3168,7 +3257,9 @@ stock void SavePunishment(int admin = 0, int target, int type, int length = -1, 
 	}
 
 	char sName[MAX_NAME_LENGTH];
-	strcopy(sName, sizeof(sName), g_sName[target]);
+	SanitizePlayerName(g_sName[target], sName, sizeof(sName));
+	if (sName[0] == '\0')
+		strcopy(sName, sizeof(sName), targetAuth);
 
 	if (DB_Connect())
 	{
